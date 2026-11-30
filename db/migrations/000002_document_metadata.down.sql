@@ -1,0 +1,3 @@
+ALTER TABLE documents ALTER COLUMN checksum DROP DEFAULT;
+ALTER TABLE documents DROP COLUMN IF EXISTS error_message;
+ALTER TABLE documents DROP COLUMN IF EXISTS namespace;

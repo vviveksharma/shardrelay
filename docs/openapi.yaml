@@ -1,0 +1,398 @@
+openapi: 3.0.3
+info:
+  title: shardrelay RAG API
+  version: 1.0.0
+  description: |
+    Document ingestion (presigned S3 upload -> S3 event -> SNS -> SQS -> worker)
+    and retrieval-augmented chat over pgvector + Ollama.
+
+    Ingestion is asynchronous: `POST /documents` returns a presigned URL and a
+    `PENDING` document. Once the file lands in S3, a worker chunks it, embeds it
+    with `nomic-embed-text` and flips the document to `INDEXED`. Poll
+    `GET /documents/{id}` to wait for that transition.
+
+    Chat is available in two shapes with identical retrieval and prompting:
+    `POST /chat` returns the whole answer as JSON, `POST /chat/stream` emits
+    Server-Sent Events so tokens render as they are generated.
+servers:
+  - url: http://localhost:8080/api/v1
+    description: Local docker compose stack
+tags:
+  - name: Documents
+    description: Upload, inspect and delete documents.
+  - name: Chat
+    description: Ask questions over indexed chunks.
+
+paths:
+  /documents:
+    post:
+      tags: [Documents]
+      summary: Create a document and get a presigned upload URL
+      operationId: createDocument
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateDocumentRequest'
+            example:
+              filename: distributed-systems.pdf
+              content_type: application/pdf
+              namespace: architecture-docs
+      responses:
+        '201':
+          description: Document row created with status PENDING.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateDocumentResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+    get:
+      tags: [Documents]
+      summary: List documents
+      operationId: listDocuments
+      parameters:
+        - name: namespace
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Exact namespace filter.
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [PENDING, PROCESSING, INDEXED, FAILED]
+      responses:
+        '200':
+          description: Documents matching the filter.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListDocumentsResponse'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /documents/{id}:
+    get:
+      tags: [Documents]
+      summary: Get one document
+      operationId: getDocument
+      parameters:
+        - $ref: '#/components/parameters/DocID'
+      responses:
+        '200':
+          description: The document.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+    delete:
+      tags: [Documents]
+      summary: Delete a document, its chunks and its S3 object
+      operationId: deleteDocument
+      parameters:
+        - $ref: '#/components/parameters/DocID'
+      responses:
+        '204':
+          description: Deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /chat:
+    post:
+      tags: [Chat]
+      summary: Ask a question and wait for the complete answer
+      description: |
+        Embeds the question, retrieves the `top_k` most similar chunks above the
+        similarity threshold, and asks the chat model to answer using only those
+        chunks. When nothing clears the threshold the answer is a fixed
+        "could not find relevant information" sentence with empty citations.
+      operationId: chat
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QueryRequest'
+            example:
+              question: What are the five tests of the GIA?
+              doc_id: 92bfb22f-0846-4566-830b-7ecfb6beaeab
+              top_k: 3
+      responses:
+        '200':
+          description: Grounded answer with its citations.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueryResponse'
+        '400':
+          description: Missing or unparsable question.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                    example: question is required
+        '500':
+          description: Retrieval or generation failure. The message is the raw cause.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+
+  /chat/stream:
+    post:
+      tags: [Chat]
+      summary: Ask a question and stream the answer as Server-Sent Events
+      description: |
+        Same retrieval as `POST /chat`; retrieval completes before the first
+        event is sent, so citations arrive first and the UI can render sources
+        while tokens are still being generated.
+
+        Event order:
+
+        1. `citations` - `[{doc_id, chunk_index, filename, similarity}, ...]`
+        2. `token` - `{"delta": "..."}` repeated once per generated fragment
+        3. `done` - `{answer, citations}` with the full accumulated answer
+        4. `error` - `{code, message}` if retrieval or generation fails
+
+        Each frame is `event: <name>\ndata: <json>\n\n`. A 120s server timeout
+        bounds one answer; a client disconnect aborts generation.
+      operationId: chatStream
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QueryRequest'
+      responses:
+        '200':
+          description: SSE stream of citations, tokens and a final done event.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-cache
+            X-Accel-Buffering:
+              schema:
+                type: string
+                example: 'no'
+              description: Disables proxy buffering so tokens reach the client immediately.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: |
+                event: citations
+                data: [{"doc_id":"92bfb22f-0846-4566-830b-7ecfb6beaeab","chunk_index":4,"filename":"distributed-systems.pdf","similarity":0.381}]
+
+                event: token
+                data: {"delta":"The five tests"}
+
+                event: done
+                data: {"answer":"The five tests are ...","citations":[...]}
+        '400':
+          description: Missing or unparsable question.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+
+components:
+  parameters:
+    DocID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      example: 92bfb22f-0846-4566-830b-7ecfb6beaeab
+
+  responses:
+    BadRequest:
+      description: Invalid request payload.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Document not found.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    InternalError:
+      description: Unexpected server-side failure.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    CreateDocumentRequest:
+      type: object
+      required: [filename, content_type]
+      properties:
+        filename:
+          type: string
+          example: distributed-systems.pdf
+        content_type:
+          type: string
+          example: application/pdf
+        namespace:
+          type: string
+          description: Defaults to `default` when omitted.
+          example: architecture-docs
+
+    PresignedUpload:
+      type: object
+      description: PUT these bytes to `url` unchanged; the headers are part of the signature.
+      properties:
+        method:
+          type: string
+          example: PUT
+        url:
+          type: string
+          format: uri
+        headers:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: string
+        expires_in_seconds:
+          type: integer
+          example: 900
+
+    CreateDocumentResponse:
+      type: object
+      properties:
+        doc_id:
+          type: string
+          format: uuid
+        filename:
+          type: string
+        namespace:
+          type: string
+        status:
+          type: string
+          enum: [PENDING, PROCESSING, INDEXED, FAILED]
+        upload:
+          $ref: '#/components/schemas/PresignedUpload'
+
+    Document:
+      type: object
+      properties:
+        doc_id:
+          type: string
+          format: uuid
+        filename:
+          type: string
+        namespace:
+          type: string
+        s3_key:
+          type: string
+          example: uploads/92bfb22f-0846-4566-830b-7ecfb6beaeab/distributed-systems.pdf
+        status:
+          type: string
+          enum: [PENDING, PROCESSING, INDEXED, FAILED]
+        chunk_count:
+          type: integer
+        error_message:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    ListDocumentsResponse:
+      type: object
+      properties:
+        documents:
+          type: array
+          items:
+            $ref: '#/components/schemas/Document'
+        total:
+          type: integer
+
+    QueryRequest:
+      type: object
+      required: [question]
+      properties:
+        question:
+          type: string
+          example: What are the five tests of the GIA?
+        doc_id:
+          type: string
+          format: uuid
+          description: Optional filter to a single document. Omit to search every document.
+        top_k:
+          type: integer
+          default: 3
+          maximum: 15
+          description: Number of chunks to retrieve. Values above 15 are clamped.
+
+    Citation:
+      type: object
+      properties:
+        doc_id:
+          type: string
+          format: uuid
+        chunk_index:
+          type: integer
+        filename:
+          type: string
+        similarity:
+          type: number
+          format: double
+          description: Cosine similarity in [0,1], rounded to 3 decimals.
+
+    QueryResponse:
+      type: object
+      properties:
+        answer:
+          type: string
+        citations:
+          type: array
+          items:
+            $ref: '#/components/schemas/Citation'
+
+    ErrorDetail:
+      type: object
+      properties:
+        code:
+          type: string
+          example: INVALID_REQUEST
+        message:
+          type: string
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          $ref: '#/components/schemas/ErrorDetail'
