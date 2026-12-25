@@ -7,6 +7,16 @@ INFRA="${ROOT}/deploy/k8s/infrastructure"
 APP="${ROOT}/deploy/k8s/app"
 NS=shardrelay
 
+apply_secret_from_example() {
+  local example="$1"
+  local target="${example%.example}"
+  if [[ ! -f "${target}" ]]; then
+    cp "${example}" "${target}"
+    echo "Created $(basename "${target}") from $(basename "${example}") (edit for non-default credentials)."
+  fi
+  kubectl apply -f "${target}"
+}
+
 if ! command -v minikube >/dev/null 2>&1; then
   echo "minikube is not installed or not on PATH" >&2
   exit 1
@@ -28,7 +38,7 @@ minikube image load "${PDF_IMAGE}"
 
 echo "Applying infrastructure..."
 kubectl apply -f "${INFRA}/namespace.yaml"
-kubectl apply -f "${INFRA}/postgres-secret.yaml"
+apply_secret_from_example "${INFRA}/postgres-secret.yaml.example"
 kubectl apply -f "${INFRA}/postgres.yaml"
 kubectl apply -f "${INFRA}/localstack-init-configmap.yaml"
 kubectl apply -f "${INFRA}/localstack-secret.yaml"
@@ -45,7 +55,7 @@ fi
 
 echo "Applying app configuration..."
 kubectl apply -f "${APP}/shardrelay-config.yaml"
-kubectl apply -f "${APP}/shardrelay-secret.yaml"
+apply_secret_from_example "${APP}/shardrelay-secret.yaml.example"
 
 echo "Publishing SQL migrations as ConfigMap db-migrations..."
 kubectl -n "${NS}" create configmap db-migrations \

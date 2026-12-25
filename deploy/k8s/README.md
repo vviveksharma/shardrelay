@@ -192,17 +192,19 @@ Set `imagePullPolicy: IfNotPresent` in manifests (already set) so Minikube uses 
 | `OLLAMA_BASE_URL` | `http://host.minikube.internal:11434` |
 | `CHAT_MODEL` / `CHAT_MODEL_FAST` | Align with models pulled on host |
 
-### Secrets — dev defaults only
+### Secrets — examples in git, real files local only
 
-| File | Contents |
-|------|----------|
-| [`infrastructure/postgres-secret.yaml`](infrastructure/postgres-secret.yaml) | `raguser` / `ragpassword` / `ragdb` |
-| [`app/shardrelay-secret.yaml`](app/shardrelay-secret.yaml) | `DATABASE_URL`, `JWT_SECRET`, AWS test keys |
-| [`infrastructure/localstack-secret.yaml`](infrastructure/localstack-secret.yaml) | Optional `LOCALSTACK_AUTH_TOKEN` |
+| Committed template | Local file (gitignored) | Contents |
+|--------------------|-------------------------|----------|
+| [`infrastructure/postgres-secret.yaml.example`](infrastructure/postgres-secret.yaml.example) | `postgres-secret.yaml` | `raguser` / `ragpassword` / `ragdb` |
+| [`app/shardrelay-secret.yaml.example`](app/shardrelay-secret.yaml.example) | `shardrelay-secret.yaml` | `DATABASE_URL`, `JWT_SECRET`, AWS test keys |
+| [`infrastructure/localstack-secret.yaml`](infrastructure/localstack-secret.yaml) | — | Optional empty `LOCALSTACK_AUTH_TOKEN` |
+
+[`deploy.sh`](deploy.sh) copies each `*.yaml.example` to its gitignored YAML on first run, then applies it.
 
 `deploy.sh` overwrites the LocalStack secret from root [`.env`](../../.env) when `LOCALSTACK_AUTH_TOKEN` is set.
 
-**Do not commit production credentials** to these YAML files.
+**Do not commit** `postgres-secret.yaml`, `shardrelay-secret.yaml`, or production credentials.
 
 ### Presigned uploads failing?
 
@@ -221,6 +223,8 @@ Or port-forward LocalStack and set `AWS_PUBLIC_ENDPOINT_URL=http://127.0.0.1:456
 ## Manual apply (without script)
 
 ```bash
+cp deploy/k8s/infrastructure/postgres-secret.yaml.example deploy/k8s/infrastructure/postgres-secret.yaml
+cp deploy/k8s/app/shardrelay-secret.yaml.example deploy/k8s/app/shardrelay-secret.yaml
 kubectl apply -f deploy/k8s/infrastructure/
 kubectl apply -f deploy/k8s/app/shardrelay-config.yaml
 kubectl apply -f deploy/k8s/app/shardrelay-secret.yaml

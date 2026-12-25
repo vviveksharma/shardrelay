@@ -1,3 +1,9 @@
 .env
 /helpers
 *.pdf
+nohup.out
+**/nohup.out
+load-testing/results.csv
+load-testing/charts/
+deploy/k8s/infrastructure/postgres-secret.yaml
+deploy/k8s/app/shardrelay-secret.yaml

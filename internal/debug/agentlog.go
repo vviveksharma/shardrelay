@@ -7,16 +7,17 @@ import (
 )
 
 func logPath() string {
-	if p := os.Getenv("DEBUG_AGENT_LOG"); p != "" {
-		return p
-	}
-	return "/Users/viveksharma172000icloud.com/Documents/order-purchase-pipeline/.cursor/debug-622682.log"
+	return os.Getenv("DEBUG_AGENT_LOG")
 }
 
 // Log appends one NDJSON debug line for this session (debug mode only).
 func Log(hypothesisID, location, message string, data map[string]any) {
 	// #region agent log
-	f, err := os.OpenFile(logPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	path := logPath()
+	if path == "" {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
 		return
 	}

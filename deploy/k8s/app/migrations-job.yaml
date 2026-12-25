@@ -25,10 +25,17 @@ spec:
       containers:
         - name: migrate
           image: migrate/migrate:v4.18.1
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: shardrelay
+                  key: DATABASE_URL
+          command:
+            - /bin/sh
+            - -c
           args:
-            - -path=/migrations
-            - -database=postgres://raguser:ragpassword@postgres:5432/ragdb?sslmode=disable
-            - up
+            - migrate -path=/migrations -database "$DATABASE_URL" up
           volumeMounts:
             - name: migrations
               mountPath: /migrations
