@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vviveksharma/shardrelay/aws"
 	"github.com/vviveksharma/shardrelay/internal/constants"
 	"github.com/vviveksharma/shardrelay/internal/logger"
 	"github.com/vviveksharma/shardrelay/internal/mocks"
@@ -16,11 +15,18 @@ import (
 	"github.com/vviveksharma/shardrelay/internal/service"
 )
 
+const testTenantID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
 func TestCreateDocument_Success(t *testing.T) {
 	repo := &mocks.MockRepository{}
-	svc := service.NewDocumentService(repo, &aws.Clients{}, logger.Nop())
+	noUpload := &mocks.MockUploader{
+		PresignUploadFn: func(context.Context, string, string) (*contracts.PresignedUploadInfo, error) {
+			return &contracts.PresignedUploadInfo{}, nil
+		},
+	}
+	svc := service.NewDocumentService(repo, noUpload, logger.Nop())
 
-	resp, err := svc.CreateDocument(context.Background(), contracts.CreateDocumentRequest{
+	resp, err := svc.CreateDocument(context.Background(), testTenantID, contracts.CreateDocumentRequest{
 		Filename:    "distributed-systems.pdf",
 		ContentType: "application/pdf",
 	})
@@ -40,6 +46,9 @@ func TestCreateDocument_Success(t *testing.T) {
 	if repo.CreateCalls != 1 || repo.LastCreated == nil {
 		t.Fatalf("expected repository Create to be called once")
 	}
+	if repo.LastCreated.TenantID != testTenantID {
+		t.Fatalf("expected tenant id to be stored, got %q", repo.LastCreated.TenantID)
+	}
 	wantKey := "uploads/" + resp.DocID + "/distributed-systems.pdf"
 	if repo.LastCreated.S3Key != wantKey {
 		t.Fatalf("expected s3 key %q, got %q", wantKey, repo.LastCreated.S3Key)
@@ -57,9 +66,9 @@ func TestCreateDocument_WithUploader(t *testing.T) {
 			}, nil
 		},
 	}
-	svc := service.NewDocumentService(repo, &aws.Clients{}, logger.Nop())
+	svc := service.NewDocumentService(repo, uploader, logger.Nop())
 
-	resp, err := svc.CreateDocument(context.Background(), contracts.CreateDocumentRequest{
+	resp, err := svc.CreateDocument(context.Background(), testTenantID, contracts.CreateDocumentRequest{
 		Filename:    "a.md",
 		ContentType: "text/markdown",
 		Namespace:   "docs",
@@ -97,7 +106,7 @@ func TestCreateDocument_Validation(t *testing.T) {
 			repo := &mocks.MockRepository{}
 			svc := service.NewDocumentService(repo, nil, logger.Nop())
 
-			_, err := svc.CreateDocument(context.Background(), tc.req)
+			_, err := svc.CreateDocument(context.Background(), testTenantID, tc.req)
 			if !errors.Is(err, service.ErrInvalidRequest) {
 				t.Fatalf("expected ErrInvalidRequest, got %v", err)
 			}
@@ -111,7 +120,7 @@ func TestCreateDocument_Validation(t *testing.T) {
 func TestGetDocument_InvalidID(t *testing.T) {
 	svc := service.NewDocumentService(&mocks.MockRepository{}, nil, logger.Nop())
 
-	_, err := svc.GetDocument(context.Background(), "not-a-uuid")
+	_, err := svc.GetDocument(context.Background(), testTenantID, "not-a-uuid")
 	if !errors.Is(err, service.ErrInvalidRequest) {
 		t.Fatalf("expected ErrInvalidRequest, got %v", err)
 	}
@@ -119,13 +128,13 @@ func TestGetDocument_InvalidID(t *testing.T) {
 
 func TestGetDocument_NotFound(t *testing.T) {
 	repo := &mocks.MockRepository{
-		GetByIDFn: func(context.Context, string) (*dbmodels.Document, error) {
+		GetByIDFn: func(context.Context, string, string) (*dbmodels.Document, error) {
 			return nil, repository.ErrNotFound
 		},
 	}
 	svc := service.NewDocumentService(repo, nil, logger.Nop())
 
-	_, err := svc.GetDocument(context.Background(), "11111111-1111-1111-1111-111111111111")
+	_, err := svc.GetDocument(context.Background(), testTenantID, "11111111-1111-1111-1111-111111111111")
 	if !errors.Is(err, service.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
@@ -143,13 +152,13 @@ func TestGetDocument_Success(t *testing.T) {
 		ErrorMessage: &errorMessage,
 	}
 	repo := &mocks.MockRepository{
-		GetByIDFn: func(context.Context, string) (*dbmodels.Document, error) {
+		GetByIDFn: func(context.Context, string, string) (*dbmodels.Document, error) {
 			return doc, nil
 		},
 	}
 	svc := service.NewDocumentService(repo, nil, logger.Nop())
 
-	resp, err := svc.GetDocument(context.Background(), doc.DocID)
+	resp, err := svc.GetDocument(context.Background(), testTenantID, doc.DocID)
 	if err != nil {
 		t.Fatalf("GetDocument returned error: %v", err)
 	}
@@ -172,7 +181,7 @@ func TestListDocuments(t *testing.T) {
 	}
 	svc := service.NewDocumentService(repo, nil, logger.Nop())
 
-	resp, err := svc.ListDocuments(context.Background(), "docs", constants.StatusIndexed)
+	resp, err := svc.ListDocuments(context.Background(), testTenantID, "docs", constants.StatusIndexed)
 	if err != nil {
 		t.Fatalf("ListDocuments returned error: %v", err)
 	}
@@ -181,6 +190,9 @@ func TestListDocuments(t *testing.T) {
 	}
 	if repo.LastFilter.Namespace != "docs" || repo.LastFilter.Status != constants.StatusIndexed {
 		t.Fatalf("filters were not passed to the repository: %+v", repo.LastFilter)
+	}
+	if repo.LastFilter.TenantID != testTenantID {
+		t.Fatalf("expected tenant filter %q, got %q", testTenantID, repo.LastFilter.TenantID)
 	}
 }
 
@@ -192,7 +204,7 @@ func TestListDocuments_Empty(t *testing.T) {
 	}
 	svc := service.NewDocumentService(repo, nil, logger.Nop())
 
-	resp, err := svc.ListDocuments(context.Background(), "", "")
+	resp, err := svc.ListDocuments(context.Background(), testTenantID, "", "")
 	if err != nil {
 		t.Fatalf("ListDocuments returned error: %v", err)
 	}
@@ -207,14 +219,14 @@ func TestDeleteDocument_Success(t *testing.T) {
 		S3Key: "uploads/a.pdf",
 	}
 	repo := &mocks.MockRepository{
-		GetByIDFn: func(context.Context, string) (*dbmodels.Document, error) {
+		GetByIDFn: func(context.Context, string, string) (*dbmodels.Document, error) {
 			return doc, nil
 		},
 	}
 	uploader := &mocks.MockUploader{}
-	svc := service.NewDocumentService(repo, &aws.Clients{}, logger.Nop())
+	svc := service.NewDocumentService(repo, uploader, logger.Nop())
 
-	if err := svc.DeleteDocument(context.Background(), doc.DocID); err != nil {
+	if err := svc.DeleteDocument(context.Background(), testTenantID, doc.DocID); err != nil {
 		t.Fatalf("DeleteDocument returned error: %v", err)
 	}
 	if uploader.DeleteCalls != 1 || uploader.LastKey != doc.S3Key {
@@ -228,7 +240,7 @@ func TestDeleteDocument_Success(t *testing.T) {
 func TestDeleteDocument_InvalidID(t *testing.T) {
 	svc := service.NewDocumentService(&mocks.MockRepository{}, nil, logger.Nop())
 
-	err := svc.DeleteDocument(context.Background(), "123")
+	err := svc.DeleteDocument(context.Background(), testTenantID, "123")
 	if !errors.Is(err, service.ErrInvalidRequest) {
 		t.Fatalf("expected ErrInvalidRequest, got %v", err)
 	}
@@ -236,13 +248,13 @@ func TestDeleteDocument_InvalidID(t *testing.T) {
 
 func TestDeleteDocument_NotFound(t *testing.T) {
 	repo := &mocks.MockRepository{
-		GetByIDFn: func(context.Context, string) (*dbmodels.Document, error) {
+		GetByIDFn: func(context.Context, string, string) (*dbmodels.Document, error) {
 			return nil, repository.ErrNotFound
 		},
 	}
 	svc := service.NewDocumentService(repo, nil, logger.Nop())
 
-	err := svc.DeleteDocument(context.Background(), "11111111-1111-1111-1111-111111111111")
+	err := svc.DeleteDocument(context.Background(), testTenantID, "11111111-1111-1111-1111-111111111111")
 	if !errors.Is(err, service.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
@@ -254,13 +266,16 @@ func TestDeleteDocument_UploaderError(t *testing.T) {
 		S3Key: "uploads/a.pdf",
 	}
 	repo := &mocks.MockRepository{
-		GetByIDFn: func(context.Context, string) (*dbmodels.Document, error) {
+		GetByIDFn: func(context.Context, string, string) (*dbmodels.Document, error) {
 			return doc, nil
 		},
 	}
-	svc := service.NewDocumentService(repo, &aws.Clients{}, logger.Nop())
+	uploader := &mocks.MockUploader{
+		DeleteObjectFn: func(context.Context, string) error { return errors.New("s3 down") },
+	}
+	svc := service.NewDocumentService(repo, uploader, logger.Nop())
 
-	err := svc.DeleteDocument(context.Background(), doc.DocID)
+	err := svc.DeleteDocument(context.Background(), testTenantID, doc.DocID)
 	if err == nil || !strings.Contains(err.Error(), "s3 down") {
 		t.Fatalf("expected the S3 error to be returned, got %v", err)
 	}

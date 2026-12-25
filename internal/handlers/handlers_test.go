@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/vviveksharma/shardrelay/internal/constants"
 	"github.com/vviveksharma/shardrelay/internal/handlers"
 	"github.com/vviveksharma/shardrelay/internal/logger"
 	"github.com/vviveksharma/shardrelay/internal/mocks"
@@ -18,9 +19,18 @@ import (
 	"github.com/vviveksharma/shardrelay/internal/service"
 )
 
+const testTenantID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+// withTenant stands in for the API key middleware: it authenticates and stores
+// the tenant id in Locals, exactly as middleware.APIKeyAuth does.
+func withTenant(c fiber.Ctx) error {
+	c.Locals(constants.TenantIDLocalKey, testTenantID)
+	return c.Next()
+}
+
 func newTestApp(svc service.IDocument) *fiber.App {
 	app := fiber.New()
-	handlers.NewDocumentHandler(svc, logger.Nop(), nil).Register(app.Group("/api/v1"))
+	handlers.NewDocumentHandler(svc, logger.Nop(), nil).Register(app.Group("/api/v1"), withTenant)
 	return app
 }
 
@@ -54,7 +64,7 @@ func perform(t *testing.T, app *fiber.App, method, path, body string) (*http.Res
 
 func TestCreateDocument_Success(t *testing.T) {
 	svc := &mocks.MockDocumentService{
-		CreateDocumentFn: func(_ context.Context, req contracts.CreateDocumentRequest) (*contracts.CreateDocumentResponse, error) {
+		CreateDocumentFn: func(_ context.Context, tenantID string, req contracts.CreateDocumentRequest) (*contracts.CreateDocumentResponse, error) {
 			return &contracts.CreateDocumentResponse{
 				DocID:     "doc-1",
 				Filename:  req.Filename,
@@ -82,6 +92,9 @@ func TestCreateDocument_Success(t *testing.T) {
 	if svc.CreateCalls != 1 || svc.LastCreateReq.Filename != "a.pdf" {
 		t.Fatalf("service was not called with the request body")
 	}
+	if svc.LastTenantID != testTenantID {
+		t.Fatalf("expected tenant %q to be forwarded, got %q", testTenantID, svc.LastTenantID)
+	}
 }
 
 func TestCreateDocument_InvalidJSON(t *testing.T) {
@@ -104,7 +117,7 @@ func TestCreateDocument_InvalidJSON(t *testing.T) {
 
 func TestCreateDocument_ServiceInvalidRequest(t *testing.T) {
 	svc := &mocks.MockDocumentService{
-		CreateDocumentFn: func(context.Context, contracts.CreateDocumentRequest) (*contracts.CreateDocumentResponse, error) {
+		CreateDocumentFn: func(context.Context, string, contracts.CreateDocumentRequest) (*contracts.CreateDocumentResponse, error) {
 			return nil, fmt.Errorf("%w: filename and content_type are required", service.ErrInvalidRequest)
 		},
 	}
@@ -119,7 +132,7 @@ func TestCreateDocument_ServiceInvalidRequest(t *testing.T) {
 
 func TestCreateDocument_ServiceError(t *testing.T) {
 	svc := &mocks.MockDocumentService{
-		CreateDocumentFn: func(context.Context, contracts.CreateDocumentRequest) (*contracts.CreateDocumentResponse, error) {
+		CreateDocumentFn: func(context.Context, string, contracts.CreateDocumentRequest) (*contracts.CreateDocumentResponse, error) {
 			return nil, errors.New("database down")
 		},
 	}
@@ -143,7 +156,7 @@ func TestCreateDocument_ServiceError(t *testing.T) {
 
 func TestListDocuments(t *testing.T) {
 	svc := &mocks.MockDocumentService{
-		ListDocumentsFn: func(context.Context, string, string) (*contracts.ListDocumentsResponse, error) {
+		ListDocumentsFn: func(context.Context, string, string, string) (*contracts.ListDocumentsResponse, error) {
 			return &contracts.ListDocumentsResponse{
 				Documents: []contracts.DocumentResponse{{DocID: "doc-1", Filename: "a.pdf", Status: "INDEXED"}},
 				Total:     1,
@@ -168,11 +181,14 @@ func TestListDocuments(t *testing.T) {
 	if svc.LastNamespace != "docs" || svc.LastStatus != "INDEXED" {
 		t.Fatalf("query params were not forwarded: namespace=%q status=%q", svc.LastNamespace, svc.LastStatus)
 	}
+	if svc.LastTenantID != testTenantID {
+		t.Fatalf("expected tenant %q to be forwarded, got %q", testTenantID, svc.LastTenantID)
+	}
 }
 
 func TestGetDocument_Success(t *testing.T) {
 	svc := &mocks.MockDocumentService{
-		GetDocumentFn: func(_ context.Context, docID string) (*contracts.DocumentResponse, error) {
+		GetDocumentFn: func(_ context.Context, tenantID, docID string) (*contracts.DocumentResponse, error) {
 			return &contracts.DocumentResponse{DocID: docID, Filename: "a.pdf", Status: "INDEXED"}, nil
 		},
 	}
@@ -190,7 +206,7 @@ func TestGetDocument_Success(t *testing.T) {
 
 func TestGetDocument_NotFound(t *testing.T) {
 	svc := &mocks.MockDocumentService{
-		GetDocumentFn: func(context.Context, string) (*contracts.DocumentResponse, error) {
+		GetDocumentFn: func(context.Context, string, string) (*contracts.DocumentResponse, error) {
 			return nil, service.ErrNotFound
 		},
 	}
@@ -205,7 +221,7 @@ func TestGetDocument_NotFound(t *testing.T) {
 
 func TestGetDocument_InvalidID(t *testing.T) {
 	svc := &mocks.MockDocumentService{
-		GetDocumentFn: func(context.Context, string) (*contracts.DocumentResponse, error) {
+		GetDocumentFn: func(context.Context, string, string) (*contracts.DocumentResponse, error) {
 			return nil, fmt.Errorf("%w: invalid document id", service.ErrInvalidRequest)
 		},
 	}
@@ -220,7 +236,7 @@ func TestGetDocument_InvalidID(t *testing.T) {
 
 func TestDeleteDocument_Success(t *testing.T) {
 	svc := &mocks.MockDocumentService{
-		DeleteDocumentFn: func(context.Context, string) error { return nil },
+		DeleteDocumentFn: func(context.Context, string, string) error { return nil },
 	}
 	app := newTestApp(svc)
 
@@ -239,7 +255,7 @@ func TestDeleteDocument_Success(t *testing.T) {
 
 func TestDeleteDocument_NotFound(t *testing.T) {
 	svc := &mocks.MockDocumentService{
-		DeleteDocumentFn: func(context.Context, string) error {
+		DeleteDocumentFn: func(context.Context, string, string) error {
 			return service.ErrNotFound
 		},
 	}

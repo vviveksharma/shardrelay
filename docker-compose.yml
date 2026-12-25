@@ -48,6 +48,17 @@ services:
         condition: service_healthy
     restart: "no"
 
+  pdf-extractor:
+    build:
+      context: .
+      dockerfile: services/pdf-extractor/Dockerfile
+    container_name: rag-pdf-extractor
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   app:
     build:
       context: .
@@ -67,13 +78,16 @@ services:
       AUDIT_QUEUE_NAME: audit-log-queue
       DATABASE_URL: postgres://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}?sslmode=disable
       OLLAMA_BASE_URL: http://host.docker.internal:11434
-      EMBED_MODEL: nomic-embed-text
-      CHAT_MODEL: qwen2.5:3b-instruct
-      # Optional smaller model for short lookups; leave empty to disable routing.
+      EMBED_MODEL: nomic-embed-text:latest
+      CHAT_MODEL: ${CHAT_MODEL:-qwen2.5:3b-instruct}
+      # Smaller model for short lookups; leave empty or equal to CHAT_MODEL to disable routing.
       CHAT_MODEL_FAST: ${CHAT_MODEL_FAST:-}
       # Keep the model (and its KV cache) resident between requests.
       OLLAMA_KEEP_ALIVE: 30m
+      PDF_EXTRACTOR_URL: http://pdf-extractor:8000/extract
     depends_on:
+      pdf-extractor:
+        condition: service_healthy
       localstack:
         condition: service_healthy
       postgres:

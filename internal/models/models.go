@@ -1,9 +1,13 @@
 package contracts
 
 import (
+	"errors"
 	"net/http"
 	"time"
 )
+
+// ErrInvalidDocID means a doc_id is not a valid UUID or does not match its rows.
+var ErrInvalidDocID = errors.New("invalid doc_id")
 
 type ErrorResponse struct {
 	Error ErrorDetail `json:"error"`
@@ -58,6 +62,11 @@ type QueryRequest struct {
 	Question string `json:"question"`
 	DocID    string `json:"doc_id,omitempty"` // optional filter
 	TopK     int    `json:"top_k,omitempty"`
+	// QuestionType optionally labels the request (factual, multi_hop,
+	// summarization, out_of_scope); it is derived from the question when empty.
+	QuestionType string `json:"question_type,omitempty"`
+	// TenantID is injected from the authenticated request, never from the body.
+	TenantID string `json:"-"`
 }
 
 type Citation struct {
@@ -105,13 +114,16 @@ type S3Event struct {
 	} `json:"Records"`
 }
 
-// DocumentFilter narrows a documents listing.
+// DocumentFilter narrows a documents listing. TenantID is always set and keeps
+// every query inside the authenticated tenant.
 type DocumentFilter struct {
+	TenantID  string
 	Namespace string
 	Status    string
 }
 
 type ChunkMetadata struct {
+	DocID      string `json:"doc_id"`
 	Filename   string `json:"filename"`
 	Namespace  string `json:"namespace"`
 	PageNumber int    `json:"page_number,omitempty"`
@@ -119,4 +131,54 @@ type ChunkMetadata struct {
 	CharStart  int    `json:"char_start"`
 	CharEnd    int    `json:"char_end"`
 	EmbedModel string `json:"embed_model"`
+	Extractor  string `json:"extractor"`
+}
+
+// ReingestResponse acknowledges a re-ingestion request for one document.
+type ReingestResponse struct {
+	DocID  string `json:"doc_id"`
+	Status string `json:"status"`
+}
+
+type TenantRequest struct {
+	Username string `json:"user_name"`
+	Password string `json:"password"`
+}
+
+type TenantResponse struct {
+	Message string `json:"message"`
+}
+
+// TenantSummary is the safe tenant projection returned by the API: no password
+// and no API key hash ever leaves the server.
+type TenantSummary struct {
+	TenantID  string    `json:"tenant_id"`
+	UserName  string    `json:"user_name"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type ListTenantResponse struct {
+	Tenants []TenantSummary `json:"tenants"`
+}
+
+// LoginResponse carries the JWT the tenant uses to manage its API keys.
+type LoginResponse struct {
+	Token     string    `json:"token"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type UpdateTenantRequest struct {
+	Username string `json:"user_name"`
+	Password string `json:"password"`
+}
+
+type UpdateTenantResponse struct {
+	Message string `json:"message"`
+}
+
+// UpdateTenantAPIKeyResponse returns the plaintext API key once; only its bcrypt
+// hash is persisted.
+type UpdateTenantAPIKeyResponse struct {
+	NewKey string `json:"new_key"`
 }

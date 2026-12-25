@@ -1,13 +1,13 @@
 package workers
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/vviveksharma/shardrelay/internal/dbmodels"
 	"io"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,8 +17,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/google/uuid"
-	"github.com/ledongthuc/pdf"
 	awsclient "github.com/vviveksharma/shardrelay/aws"
+	"github.com/vviveksharma/shardrelay/internal/constants"
 	"github.com/vviveksharma/shardrelay/internal/logger"
 	contracts "github.com/vviveksharma/shardrelay/internal/models"
 	"github.com/vviveksharma/shardrelay/internal/ollama"
@@ -31,6 +31,10 @@ type RAGWorker struct {
 	ollamaClient  *ollama.Client
 	docsRepoLayer repository.IRepository
 	log           *logger.Logger
+
+	extractor  *Extractor
+	embedFn    func(ctx context.Context, texts []string) ([][]float32, error)
+	downloadFn func(ctx context.Context, key string) ([]byte, error)
 }
 
 func NewRAGWorker(awsClient *awsclient.Clients, ollamaClient *ollama.Client, repo repository.IRepository, log *logger.Logger) *RAGWorker {
@@ -39,6 +43,7 @@ func NewRAGWorker(awsClient *awsclient.Clients, ollamaClient *ollama.Client, rep
 		ollamaClient:  ollamaClient,
 		docsRepoLayer: repo,
 		log:           logger.OrNop(log),
+		extractor:     NewExtractor(DefaultExtractConfig()),
 	}
 }
 
@@ -142,57 +147,10 @@ func (r *RAGWorker) ProcessMessage(ctx context.Context, msg types.Message) error
 		}
 		r.log.Debug("downloaded s3 object", "doc_id", docID, "key", decodedKey, "bytes", len(pdfBytes))
 
-		plainText, err := extractTextFromPDF(pdfBytes)
-		if err != nil {
-			r.log.Error("extract pdf text failed", "doc_id", docID, "key", decodedKey, "error", err)
-			return fmt.Errorf("extract pdf text for %s: %w", docID, err)
-		}
-
-		textChunks := chunkText(plainText, 900, 150)
-		if len(textChunks) == 0 {
-			r.log.Warn("no extractable text in document", "doc_id", docID, "key", decodedKey)
-			return fmt.Errorf("no extractable text found in %s", decodedKey)
-		}
-		r.log.Debug("chunked document text", "doc_id", docID, "chars", len(plainText), "chunks", len(textChunks))
-
-		embeddings, err := r.GenerateEmbedding(ctx, textChunks)
-		if err != nil {
-			r.log.Error("generate embeddings failed", "doc_id", docID, "chunks", len(textChunks), "error", err)
+		if _, err := r.ingestDocument(ctx, docID, filename, pdfBytes); err != nil {
+			r.log.Error("ingest document failed", "doc_id", docID, "filename", filename, "key", decodedKey, "error", err)
 			return err
 		}
-		if len(embeddings) != len(textChunks) {
-			r.log.Error("embedding count mismatch", "doc_id", docID,
-				"embeddings", len(embeddings), "chunks", len(textChunks))
-			return fmt.Errorf("embedding count mismatch for %s: got %d embeddings for %d chunks",
-				docID, len(embeddings), len(textChunks))
-		}
-
-		metaBytes, err := json.Marshal(contracts.ChunkMetadata{
-			Filename:   filename,
-			EmbedModel: "nomic-embed-text",
-		})
-		if err != nil {
-			return fmt.Errorf("marshal chunk metadata: %w", err)
-		}
-
-		dbChunks := make([]dbmodels.DocumentChunk, len(textChunks))
-		for i, text := range textChunks {
-			dbChunks[i] = dbmodels.DocumentChunk{
-				ChunkID:    uuid.NewString(),
-				DocID:      docID,
-				ChunkIndex: i,
-				Content:    text,
-				Embedding:  formatVector(embeddings[i]),
-				Metadata:   datatypes.JSON(metaBytes),
-			}
-		}
-
-		// Atomically replace chunks and update document status to INDEXED
-		if err := r.docsRepoLayer.SaveIndexedDocument(ctx, docID, dbChunks); err != nil {
-			r.log.Error("save indexed document failed", "doc_id", docID, "chunks", len(dbChunks), "key", decodedKey, "error", err)
-			return fmt.Errorf("save indexed document %s: %w", docID, err)
-		}
-		r.log.Info("document indexed", "doc_id", docID, "chunks", len(dbChunks), "key", decodedKey)
 	}
 
 	// 5. Delete message from SQS ONLY after Postgres commits
@@ -233,6 +191,130 @@ func (r *RAGWorker) downloadS3Object(ctx context.Context, key string) ([]byte, e
 	return io.ReadAll(resp.Body)
 }
 
+// ReingestDocument replaces every chunk for doc_id with freshly extracted and
+// re-embedded chunks. Old chunks are deleted in the same transaction.
+func (r *RAGWorker) ReingestDocument(ctx context.Context, docID string) error {
+	if _, err := uuid.Parse(docID); err != nil {
+		return fmt.Errorf("%w: invalid doc_id %q", contracts.ErrInvalidDocID, docID)
+	}
+	doc, err := r.docsRepoLayer.GetByDocID(ctx, docID)
+	if err != nil {
+		return fmt.Errorf("load document %s: %w", docID, err)
+	}
+	download := r.downloadFn
+	if download == nil {
+		download = r.downloadS3Object
+	}
+	pdfBytes, err := download(ctx, doc.S3Key)
+	if err != nil {
+		return fmt.Errorf("download document %s: %w", docID, err)
+	}
+	r.log.Info("re-ingesting document", "doc_id", docID, "filename", doc.Filename, "key", doc.S3Key)
+	quarantined, err := r.ingestDocument(ctx, docID, doc.Filename, pdfBytes)
+	if err != nil {
+		return err
+	}
+	if quarantined {
+		r.log.Warn("re-ingested document quarantined", "doc_id", docID, "filename", doc.Filename,
+			"status", constants.StatusNeedsReview)
+		return nil
+	}
+	return nil
+}
+
+// ingestDocument extracts text, chunks, embeds and replaces stored chunks.
+// When extraction yields unusable text, the document is marked needs_review
+// and quarantined=true is returned with a nil error.
+func (r *RAGWorker) ingestDocument(ctx context.Context, docID, filename string, pdfBytes []byte) (quarantined bool, err error) {
+	if _, err := uuid.Parse(docID); err != nil {
+		return false, fmt.Errorf("%w: invalid doc_id %q", contracts.ErrInvalidDocID, docID)
+	}
+
+	tmp, err := os.CreateTemp("", "rag-*.pdf")
+	if err != nil {
+		return false, fmt.Errorf("create temp pdf: %w", err)
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(pdfBytes); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpPath)
+		return false, fmt.Errorf("write temp pdf: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return false, fmt.Errorf("close temp pdf: %w", err)
+	}
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	result, err := r.extractor.Extract(ctx, tmpPath)
+	if err != nil {
+		r.log.Error("pdf text extraction rejected",
+			"doc_id", docID, "filename", filename, "reason", err.Error())
+		if markErr := r.docsRepoLayer.MarkNeedsReview(ctx, docID, err.Error()); markErr != nil {
+			return false, fmt.Errorf("mark needs_review %s: %w", docID, markErr)
+		}
+		return true, nil
+	}
+
+	textChunks := chunkText(result.Text, 900, 150)
+	if len(textChunks) == 0 {
+		reason := "no extractable text in document"
+		r.log.Error("pdf text extraction empty", "doc_id", docID, "filename", filename, "reason", reason)
+		if err := r.docsRepoLayer.MarkNeedsReview(ctx, docID, reason); err != nil {
+			return false, fmt.Errorf("mark needs_review %s: %w", docID, err)
+		}
+		return true, nil
+	}
+	r.log.Debug("chunked document text", "doc_id", docID, "extractor", result.Extractor,
+		"chars", len(result.Text), "chunks", len(textChunks))
+
+	embed := r.embedFn
+	if embed == nil {
+		embed = r.GenerateEmbedding
+	}
+	embeddings, err := embed(ctx, textChunks)
+	if err != nil {
+		r.log.Error("generate embeddings failed", "doc_id", docID, "chunks", len(textChunks), "error", err)
+		return false, err
+	}
+	if len(embeddings) != len(textChunks) {
+		r.log.Error("embedding count mismatch", "doc_id", docID,
+			"embeddings", len(embeddings), "chunks", len(textChunks))
+		return false, fmt.Errorf("embedding count mismatch for %s: got %d embeddings for %d chunks",
+			docID, len(embeddings), len(textChunks))
+	}
+
+	dbChunks := make([]dbmodels.DocumentChunk, len(textChunks))
+	for i, text := range textChunks {
+		metaBytes, err := json.Marshal(contracts.ChunkMetadata{
+			DocID:      docID,
+			Filename:   filename,
+			EmbedModel: "nomic-embed-text",
+			Extractor:  result.Extractor,
+		})
+		if err != nil {
+			return false, fmt.Errorf("marshal chunk metadata: %w", err)
+		}
+		dbChunks[i] = dbmodels.DocumentChunk{
+			ChunkID:    uuid.NewString(),
+			DocID:      docID,
+			ChunkIndex: i,
+			Content:    text,
+			Embedding:  formatVector(embeddings[i]),
+			Metadata:   datatypes.JSON(metaBytes),
+		}
+	}
+
+	// Atomically replace chunks for doc_id and update status to INDEXED.
+	if err := r.docsRepoLayer.SaveIndexedDocument(ctx, docID, dbChunks); err != nil {
+		r.log.Error("save indexed document failed", "doc_id", docID, "chunks", len(dbChunks), "error", err)
+		return false, fmt.Errorf("save indexed document %s: %w", docID, err)
+	}
+	r.log.Info("document indexed", "doc_id", docID, "filename", filename,
+		"chunks", len(dbChunks), "extractor", result.Extractor)
+	return false, nil
+}
+
 func formatVector(vec []float32) string {
 	var sb strings.Builder
 	sb.WriteByte('[')
@@ -244,22 +326,6 @@ func formatVector(vec []float32) string {
 	}
 	sb.WriteByte(']')
 	return sb.String()
-}
-
-func extractTextFromPDF(data []byte) (string, error) {
-	reader, err := pdf.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return "", err
-	}
-	var buf bytes.Buffer
-	plainText, err := reader.GetPlainText()
-	if err != nil {
-		return "", err
-	}
-	if _, err := buf.ReadFrom(plainText); err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(buf.String()), nil
 }
 
 func chunkText(text string, chunkSize, overlap int) []string {

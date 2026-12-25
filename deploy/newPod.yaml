@@ -1,0 +1,31 @@
+# Minimal API-only pod for image smoke tests. Full stack: deploy/k8s/README.md
+apiVersion: v1
+kind: Pod
+metadata:
+  name: shardrelay-api
+  namespace: shardrelay
+  labels:
+    app: shardrelay-api
+spec:
+  containers:
+    - name: shardrelay
+      image: order-purchase-pipeline-app:latest
+      imagePullPolicy: IfNotPresent
+      ports:
+        - containerPort: 8080
+      env:
+        - name: PORT
+          value: "8080"
+        # Minimal — full stack needs DB, LocalStack, pdf-extractor, Ollama (see compose)
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: 8080
+        initialDelaySeconds: 10
+        periodSeconds: 10
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: 8080
+        initialDelaySeconds: 5
+        periodSeconds: 15

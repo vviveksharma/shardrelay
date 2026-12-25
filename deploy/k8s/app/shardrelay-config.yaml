@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shardrelay-config
+  namespace: shardrelay
+data:
+  PORT: "8080"
+  LOG_LEVEL: debug
+  AWS_REGION: us-east-1
+  AWS_ENDPOINT_URL: http://localstack:4566
+  # Presigned S3 URLs for clients on your machine (Minikube NodePort 30466). With `minikube tunnel`, use the URL from `minikube service localstack --url` instead.
+  AWS_PUBLIC_ENDPOINT_URL: http://127.0.0.1:30466
+  S3_BUCKET: raw-docs
+  RAG_QUEUE_NAME: rag-queue
+  AUDIT_QUEUE_NAME: audit-log-queue
+  PDF_EXTRACTOR_URL: http://pdf-extractor:8000/extract
+  # Ollama on the Mac host (run `ollama serve` on the machine running Minikube).
+  OLLAMA_BASE_URL: http://host.minikube.internal:11434
+  # 3B main on Mac CPU (faster prefill/gen than 8B); set CHAT_MODEL_FAST empty to disable routing.
+  CHAT_MODEL: qwen2.5:3b-instruct
+  CHAT_MODEL_FAST: qwen2.5:3b-instruct
+  EMBED_MODEL: nomic-embed-text:latest
+  NUM_PREDICT: "240"
+  NUM_PREDICT_FAST: "90"
+  OLLAMA_KEEP_ALIVE: 30m
+  MAX_CONCURRENT: "2"
+  # Optional on the API pod (forwarded to Ollama chat): physical CPU count on the Mac host, e.g. "8"
+  # OLLAMA_NUM_THREAD: "8"

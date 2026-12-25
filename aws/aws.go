@@ -165,6 +165,17 @@ func Connect(ctx context.Context, appLog *logger.Logger) *Clients {
 	}
 }
 
+// Ping verifies the configured documents bucket is reachable.
+func (c *Clients) Ping(ctx context.Context) error {
+	if c == nil || c.S3 == nil {
+		return fmt.Errorf("s3 client not configured")
+	}
+	_, err := c.S3.HeadBucket(ctx, &s3.HeadBucketInput{
+		Bucket: aws.String(c.BucketName),
+	})
+	return err
+}
+
 // DeleteObject removes an object from the documents bucket.
 func (c *Clients) DeleteObject(ctx context.Context, key string) error {
 	c.log().Debug("aws: deleting s3 object", "bucket", c.BucketName, "key", key)

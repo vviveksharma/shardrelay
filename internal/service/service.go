@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/vviveksharma/shardrelay/aws"
 	"github.com/vviveksharma/shardrelay/internal/constants"
 	"github.com/vviveksharma/shardrelay/internal/logger"
 	contracts "github.com/vviveksharma/shardrelay/internal/models"
@@ -22,12 +21,19 @@ var (
 	ErrNotFound = repository.ErrNotFound
 )
 
-// IDocument is the business-logic contract for documents.
+// IDocument is the business-logic contract for documents. Every method is
+// scoped to the tenant id resolved from the request's API key.
 type IDocument interface {
-	CreateDocument(ctx context.Context, req contracts.CreateDocumentRequest) (*contracts.CreateDocumentResponse, error)
-	ListDocuments(ctx context.Context, namespace, status string) (*contracts.ListDocumentsResponse, error)
-	GetDocument(ctx context.Context, docID string) (*contracts.DocumentResponse, error)
-	DeleteDocument(ctx context.Context, docID string) error
+	CreateDocument(ctx context.Context, tenantID string, req contracts.CreateDocumentRequest) (*contracts.CreateDocumentResponse, error)
+	ListDocuments(ctx context.Context, tenantID, namespace, status string) (*contracts.ListDocumentsResponse, error)
+	GetDocument(ctx context.Context, tenantID, docID string) (*contracts.DocumentResponse, error)
+	DeleteDocument(ctx context.Context, tenantID, docID string) error
+	ReingestDocument(ctx context.Context, tenantID, docID string) (*contracts.ReingestResponse, error)
+}
+
+// Reindexer replaces stored chunks for one document; *workers.RAGWorker implements it.
+type Reindexer interface {
+	ReingestDocument(ctx context.Context, docID string) error
 }
 
 // Presigner is the mockable subset of the AWS client used by the service.
@@ -39,16 +45,26 @@ type Presigner interface {
 // DocumentService implements IDocument on top of the repository.
 type DocumentService struct {
 	repo      repository.IRepository
-	awsClient *aws.Clients
+	uploader  Presigner
+	reindexer Reindexer
 	log       *logger.Logger
 }
 
-// NewDocumentService injects the repository and an optional S3 presigner.
-func NewDocumentService(repo repository.IRepository, awsClient *aws.Clients, log *logger.Logger) *DocumentService {
-	return &DocumentService{repo: repo, awsClient: awsClient, log: logger.OrNop(log)}
+// SetReindexer wires the worker used by ReingestDocument after construction.
+func (s *DocumentService) SetReindexer(r Reindexer) {
+	s.reindexer = r
 }
 
-func (s *DocumentService) CreateDocument(ctx context.Context, req contracts.CreateDocumentRequest) (*contracts.CreateDocumentResponse, error) {
+// NewDocumentService injects the repository and the S3 uploader (*aws.Clients in production).
+func NewDocumentService(repo repository.IRepository, uploader Presigner, log *logger.Logger) *DocumentService {
+	return &DocumentService{repo: repo, uploader: uploader, log: logger.OrNop(log)}
+}
+
+func (s *DocumentService) CreateDocument(ctx context.Context, tenantID string, req contracts.CreateDocumentRequest) (*contracts.CreateDocumentResponse, error) {
+	if strings.TrimSpace(tenantID) == "" {
+		s.log.Warn("service: create document rejected", "reason", "missing tenant id")
+		return nil, fmt.Errorf("%w: tenant id is required", ErrInvalidRequest)
+	}
 	if strings.TrimSpace(req.Filename) == "" || strings.TrimSpace(req.ContentType) == "" {
 		s.log.Warn("service: create document rejected", "reason", "missing filename or content_type", "filename", req.Filename)
 		return nil, fmt.Errorf("%w: filename and content_type are required", ErrInvalidRequest)
@@ -63,6 +79,7 @@ func (s *DocumentService) CreateDocument(ctx context.Context, req contracts.Crea
 	s.log.Debug("service: creating document", "doc_id", docID, "filename", req.Filename, "namespace", namespace)
 	doc := &dbmodels.Document{
 		DocID:      docID,
+		TenantID:   tenantID,
 		S3Key:      fmt.Sprintf("uploads/%s/%s", docID, req.Filename),
 		Filename:   req.Filename,
 		Namespace:  namespace,
@@ -75,7 +92,7 @@ func (s *DocumentService) CreateDocument(ctx context.Context, req contracts.Crea
 		return nil, fmt.Errorf("create document: %w", err)
 	}
 
-	upload, err := s.awsClient.PresignUpload(ctx, req.Filename, docID)
+	upload, err := s.uploader.PresignUpload(ctx, req.Filename, docID)
 	if err != nil {
 		s.log.Error("service: generate presigned url failed", "doc_id", docID, "filename", req.Filename, "error", err)
 		return nil, fmt.Errorf("error while generating the presignedURL: %w", err)
@@ -98,8 +115,9 @@ func (s *DocumentService) CreateDocument(ctx context.Context, req contracts.Crea
 	return resp, nil
 }
 
-func (s *DocumentService) ListDocuments(ctx context.Context, namespace, status string) (*contracts.ListDocumentsResponse, error) {
+func (s *DocumentService) ListDocuments(ctx context.Context, tenantID, namespace, status string) (*contracts.ListDocumentsResponse, error) {
 	docs, err := s.repo.List(ctx, contracts.DocumentFilter{
+		TenantID:  tenantID,
 		Namespace: namespace,
 		Status:    status,
 	})
@@ -120,15 +138,15 @@ func (s *DocumentService) ListDocuments(ctx context.Context, namespace, status s
 	}, nil
 }
 
-func (s *DocumentService) GetDocument(ctx context.Context, docID string) (*contracts.DocumentResponse, error) {
+func (s *DocumentService) GetDocument(ctx context.Context, tenantID, docID string) (*contracts.DocumentResponse, error) {
 	if _, err := uuid.Parse(docID); err != nil {
 		s.log.Warn("service: get document rejected", "doc_id", docID, "reason", "invalid document id")
 		return nil, fmt.Errorf("%w: invalid document id", ErrInvalidRequest)
 	}
 
-	doc, err := s.repo.GetByID(ctx, docID)
+	doc, err := s.repo.GetByID(ctx, tenantID, docID)
 	if err != nil {
-		s.log.Error("service: get document failed", "doc_id", docID, "error", err)
+		s.log.Error("service: get document failed", "tenant_id", tenantID, "doc_id", docID, "error", err)
 		return nil, err
 	}
 
@@ -136,30 +154,51 @@ func (s *DocumentService) GetDocument(ctx context.Context, docID string) (*contr
 	return &resp, nil
 }
 
-func (s *DocumentService) DeleteDocument(ctx context.Context, docID string) error {
+func (s *DocumentService) DeleteDocument(ctx context.Context, tenantID, docID string) error {
 	if _, err := uuid.Parse(docID); err != nil {
 		s.log.Warn("service: delete document rejected", "doc_id", docID, "reason", "invalid document id")
 		return fmt.Errorf("%w: invalid document id", ErrInvalidRequest)
 	}
 
-	doc, err := s.repo.GetByID(ctx, docID)
+	doc, err := s.repo.GetByID(ctx, tenantID, docID)
 	if err != nil {
-		s.log.Error("service: load document for delete failed", "doc_id", docID, "error", err)
+		s.log.Error("service: load document for delete failed", "tenant_id", tenantID, "doc_id", docID, "error", err)
 		return err
 	}
 
 	s.log.Debug("service: deleting document", "doc_id", docID, "s3_key", doc.S3Key)
-	err = s.awsClient.DeleteObject(ctx, doc.S3Key)
+	err = s.uploader.DeleteObject(ctx, doc.S3Key)
 	if err != nil {
 		s.log.Error("service: delete s3 object failed", "doc_id", docID, "s3_key", doc.S3Key, "error", err)
 		return err
 	}
-	if err := s.repo.Delete(ctx, docID); err != nil {
-		s.log.Error("service: delete document row failed", "doc_id", docID, "error", err)
+	if err := s.repo.Delete(ctx, tenantID, docID); err != nil {
+		s.log.Error("service: delete document row failed", "tenant_id", tenantID, "doc_id", docID, "error", err)
 		return err
 	}
 	s.log.Info("service: document deleted", "doc_id", docID)
 	return nil
+}
+
+// ReingestDocument verifies the document belongs to the tenant, then asks the
+// worker to replace all chunks for doc_id.
+func (s *DocumentService) ReingestDocument(ctx context.Context, tenantID, docID string) (*contracts.ReingestResponse, error) {
+	if _, err := uuid.Parse(docID); err != nil {
+		s.log.Warn("service: reingest document rejected", "doc_id", docID, "reason", "invalid document id")
+		return nil, fmt.Errorf("%w: invalid document id", ErrInvalidRequest)
+	}
+	if s.reindexer == nil {
+		return nil, errors.New("reingest is not configured")
+	}
+	if _, err := s.repo.GetByID(ctx, tenantID, docID); err != nil {
+		return nil, err
+	}
+	if err := s.reindexer.ReingestDocument(ctx, docID); err != nil {
+		s.log.Error("service: reingest document failed", "tenant_id", tenantID, "doc_id", docID, "error", err)
+		return nil, fmt.Errorf("reingest document: %w", err)
+	}
+	s.log.Info("service: document reingested", "doc_id", docID)
+	return &contracts.ReingestResponse{DocID: docID, Status: constants.StatusIndexed}, nil
 }
 
 func toDocumentResponse(doc *dbmodels.Document) contracts.DocumentResponse {

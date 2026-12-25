@@ -3,8 +3,12 @@ package repository
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/vviveksharma/shardrelay/internal/dbmodels"
+	"github.com/vviveksharma/shardrelay/internal/debug"
 
+	"github.com/google/uuid"
+	"github.com/vviveksharma/shardrelay/internal/constants"
 	"github.com/vviveksharma/shardrelay/internal/logger"
 	contracts "github.com/vviveksharma/shardrelay/internal/models"
 	"gorm.io/gorm"
@@ -13,14 +17,17 @@ import (
 // ErrNotFound is returned when a document does not exist.
 var ErrNotFound = errors.New("document not found")
 
-// IRepository is the persistence contract for documents.
+// IRepository is the persistence contract for documents. Every read and write
+// is scoped to a tenant so one tenant can never observe another's documents.
 type IRepository interface {
 	Create(ctx context.Context, doc *dbmodels.Document) error
-	GetByID(ctx context.Context, docID string) (*dbmodels.Document, error)
+	GetByID(ctx context.Context, tenantID, docID string) (*dbmodels.Document, error)
 	List(ctx context.Context, filter contracts.DocumentFilter) ([]dbmodels.Document, error)
-	Delete(ctx context.Context, docID string) error
+	Delete(ctx context.Context, tenantID, docID string) error
+	GetByDocID(ctx context.Context, docID string) (*dbmodels.Document, error)
 	SaveIndexedDocument(ctx context.Context, docID string, chunks []dbmodels.DocumentChunk) error
-	SearchSimilarChunks(ctx context.Context, queryVector string, docID string, topK int, minSimilarity float64) ([]dbmodels.RetrievedChunk, error)
+	MarkNeedsReview(ctx context.Context, docID string, reason string) error
+	SearchSimilarChunks(ctx context.Context, tenantID string, queryVector string, docID string, topK int, minSimilarity float64) ([]dbmodels.RetrievedChunk, error)
 }
 
 // Repository is the Postgres-backed implementation of IRepository.
@@ -43,9 +50,9 @@ func (r *Repository) Create(ctx context.Context, doc *dbmodels.Document) error {
 	return nil
 }
 
-func (r *Repository) GetByID(ctx context.Context, docID string) (*dbmodels.Document, error) {
+func (r *Repository) GetByID(ctx context.Context, tenantID, docID string) (*dbmodels.Document, error) {
 	var doc dbmodels.Document
-	err := r.db.WithContext(ctx).Where("doc_id = ?", docID).First(&doc).Error
+	err := r.db.WithContext(ctx).Where("doc_id = ? AND tenant_id = ?", docID, tenantID).First(&doc).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		r.log.Warn("repository: document not found", "doc_id", docID)
 		return nil, ErrNotFound
@@ -58,7 +65,7 @@ func (r *Repository) GetByID(ctx context.Context, docID string) (*dbmodels.Docum
 }
 
 func (r *Repository) List(ctx context.Context, filter contracts.DocumentFilter) ([]dbmodels.Document, error) {
-	query := r.db.WithContext(ctx).Model(&dbmodels.Document{})
+	query := r.db.WithContext(ctx).Model(&dbmodels.Document{}).Where("tenant_id = ?", filter.TenantID)
 	if filter.Namespace != "" {
 		query = query.Where("namespace = ?", filter.Namespace)
 	}
@@ -75,8 +82,8 @@ func (r *Repository) List(ctx context.Context, filter contracts.DocumentFilter) 
 	return docs, nil
 }
 
-func (r *Repository) Delete(ctx context.Context, docID string) error {
-	result := r.db.WithContext(ctx).Where("doc_id = ?", docID).Delete(&dbmodels.Document{})
+func (r *Repository) Delete(ctx context.Context, tenantID, docID string) error {
+	result := r.db.WithContext(ctx).Where("doc_id = ? AND tenant_id = ?", docID, tenantID).Delete(&dbmodels.Document{})
 	if result.Error != nil {
 		r.log.Error("repository: delete document failed", "doc_id", docID, "error", result.Error)
 		return result.Error
@@ -89,7 +96,66 @@ func (r *Repository) Delete(ctx context.Context, docID string) error {
 	return nil
 }
 
+// GetByDocID loads a document by validated doc_id (worker-side lookup).
+func (r *Repository) GetByDocID(ctx context.Context, docID string) (*dbmodels.Document, error) {
+	if _, err := uuid.Parse(docID); err != nil {
+		return nil, fmt.Errorf("%w: invalid doc_id %q", contracts.ErrInvalidDocID, docID)
+	}
+	var doc dbmodels.Document
+	err := r.db.WithContext(ctx).Where("doc_id = ?", docID).First(&doc).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		r.log.Warn("repository: document not found", "doc_id", docID)
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		r.log.Error("repository: get document by doc_id failed", "doc_id", docID, "error", err)
+		return nil, err
+	}
+	return &doc, nil
+}
+
+// MarkNeedsReview quarantines a document: stale chunks are removed and the
+// document status becomes needs_review with the reason recorded.
+func (repo *Repository) MarkNeedsReview(ctx context.Context, docID string, reason string) error {
+	if _, err := uuid.Parse(docID); err != nil {
+		return fmt.Errorf("%w: invalid doc_id %q", contracts.ErrInvalidDocID, docID)
+	}
+	err := repo.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("doc_id = ?", docID).Delete(&dbmodels.DocumentChunk{}).Error; err != nil {
+			return err
+		}
+		result := tx.Model(&dbmodels.Document{}).
+			Where("doc_id = ?", docID).
+			Updates(map[string]any{
+				"status":        constants.StatusNeedsReview,
+				"chunk_count":   0,
+				"error_message": reason,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			repo.log.Warn("repository: document to quarantine is missing", "doc_id", docID)
+		}
+		return nil
+	})
+	if err != nil {
+		repo.log.Error("repository: mark needs_review failed", "doc_id", docID, "error", err)
+		return err
+	}
+	repo.log.Warn("repository: document marked needs_review", "doc_id", docID, "reason", reason)
+	return nil
+}
+
 func (repo *Repository) SaveIndexedDocument(ctx context.Context, docID string, chunks []dbmodels.DocumentChunk) error {
+	if _, err := uuid.Parse(docID); err != nil {
+		return fmt.Errorf("%w: invalid doc_id %q", contracts.ErrInvalidDocID, docID)
+	}
+	for i := range chunks {
+		if chunks[i].DocID != docID {
+			return fmt.Errorf("%w: chunk %d has doc_id %q, want %q", contracts.ErrInvalidDocID, i, chunks[i].DocID, docID)
+		}
+	}
 	repo.log.Debug("repository: saving indexed document", "doc_id", docID, "chunk_count", len(chunks))
 	err := repo.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("doc_id = ?", docID).Delete(&dbmodels.DocumentChunk{}).Error; err != nil {
@@ -103,8 +169,9 @@ func (repo *Repository) SaveIndexedDocument(ctx context.Context, docID string, c
 		result := tx.Model(&dbmodels.Document{}).
 			Where("doc_id = ?", docID).
 			Updates(map[string]any{
-				"status":      "INDEXED",
-				"chunk_count": len(chunks),
+				"status":        "INDEXED",
+				"chunk_count":   len(chunks),
+				"error_message": nil,
 			})
 		if result.Error != nil {
 			repo.log.Error("repository: mark document indexed failed", "doc_id", docID, "error", result.Error)
@@ -123,7 +190,7 @@ func (repo *Repository) SaveIndexedDocument(ctx context.Context, docID string, c
 	return nil
 }
 
-func (repo *Repository) SearchSimilarChunks(ctx context.Context, queryVector string, docID string, topK int, minSimilarity float64) ([]dbmodels.RetrievedChunk, error) {
+func (repo *Repository) SearchSimilarChunks(ctx context.Context, tenantID string, queryVector string, docID string, topK int, minSimilarity float64) ([]dbmodels.RetrievedChunk, error) {
 	if topK <= 0 {
 		topK = 5
 	}
@@ -131,28 +198,81 @@ func (repo *Repository) SearchSimilarChunks(ctx context.Context, queryVector str
 	var results []dbmodels.RetrievedChunk
 	query := `
 		SELECT
-			chunk_id,
-			doc_id,
-			chunk_index,
-			content,
-			metadata,
-			1 - (embedding <=> ?::vector) AS similarity
-		FROM document_chunks
-		WHERE (1 - (embedding <=> ?::vector)) >= ?
+			dc.chunk_id,
+			dc.doc_id,
+			dc.chunk_index,
+			dc.content,
+			dc.metadata,
+			1 - (dc.embedding <=> ?::vector) AS similarity
+		FROM document_chunks dc
+		JOIN documents d ON d.doc_id = dc.doc_id
+		WHERE d.tenant_id = ?::uuid
+		  AND (1 - (dc.embedding <=> ?::vector)) >= ?
 	`
-	args := []any{queryVector, minSimilarity}
+	// The tenant filter is mandatory; the two vector placeholders are the
+	// similarity projection and the WHERE comparison.
+	args := []any{queryVector, tenantID, queryVector, minSimilarity}
 
 	// The doc filter is optional, so it is appended only when set: passing an
 	// empty string to a uuid comparison raises SQLSTATE 22P02.
 	if docID != "" {
-		query += ` AND doc_id = ?::uuid`
+		if _, err := uuid.Parse(docID); err != nil {
+			return nil, fmt.Errorf("%w: invalid doc_id %q", contracts.ErrInvalidDocID, docID)
+		}
+		query += ` AND dc.doc_id = ?::uuid`
 		args = append(args, docID)
 	}
 
-	query += ` ORDER BY embedding <=> ?::vector ASC LIMIT ?`
+	query += ` ORDER BY dc.embedding <=> ?::vector ASC LIMIT ?`
 	args = append(args, queryVector, topK)
 
 	err := repo.db.WithContext(ctx).Raw(query, args...).Scan(&results).Error
+	if err != nil {
+		return results, err
+	}
 
-	return results, err
+	// #region agent log
+	var chunkRows int64
+	countQ := `
+		SELECT COUNT(*) FROM document_chunks dc
+		JOIN documents d ON d.doc_id = dc.doc_id
+		WHERE d.tenant_id = ?::uuid`
+	countArgs := []any{tenantID}
+	if docID != "" {
+		countQ += ` AND dc.doc_id = ?::uuid`
+		countArgs = append(countArgs, docID)
+	}
+	_ = repo.db.WithContext(ctx).Raw(countQ, countArgs...).Scan(&chunkRows)
+
+	topSim := -1.0
+	var topSimRow struct {
+		Similarity float64 `gorm:"column:similarity"`
+	}
+	topQ := `
+		SELECT 1 - (dc.embedding <=> ?::vector) AS similarity
+		FROM document_chunks dc
+		JOIN documents d ON d.doc_id = dc.doc_id
+		WHERE d.tenant_id = ?::uuid`
+	topArgs := []any{queryVector, tenantID}
+	if docID != "" {
+		topQ += ` AND dc.doc_id = ?::uuid`
+		topArgs = append(topArgs, docID)
+	}
+	topQ += ` ORDER BY dc.embedding <=> ?::vector ASC LIMIT 1`
+	topArgs = append(topArgs, queryVector)
+	if scanErr := repo.db.WithContext(ctx).Raw(topQ, topArgs...).Scan(&topSimRow).Error; scanErr == nil {
+		topSim = topSimRow.Similarity
+	}
+	debug.Log("B,C,D", "repository/repository.go:SearchSimilarChunks", "vector search finished", map[string]any{
+		"tenant_id":         tenantID,
+		"doc_id":            docID,
+		"min_similarity":    minSimilarity,
+		"results_above_thr": len(results),
+		"chunk_rows_scoped": chunkRows,
+		"top1_similarity":   topSim,
+		"query_vec_len":     len(queryVector),
+	})
+	// #endregion
+
+	return results, nil
 }

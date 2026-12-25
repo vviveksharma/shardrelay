@@ -1,0 +1,64 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: shardrelay-api
+  namespace: shardrelay
+  labels:
+    app: shardrelay-api
+spec:
+  type: NodePort
+  selector:
+    app: shardrelay-api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      nodePort: 30080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shardrelay-api
+  namespace: shardrelay
+  labels:
+    app: shardrelay-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: shardrelay-api
+  template:
+    metadata:
+      labels:
+        app: shardrelay-api
+    spec:
+      containers:
+        - name: shardrelay
+          image: order-purchase-pipeline-app:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: shardrelay-config
+            - secretRef:
+                name: shardrelay
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
